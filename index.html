@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>4:6 Portrait Crop &amp; Compress</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      max-width: 600px;
+      margin: 48px auto;
+      padding: 0 16px;
+      color: #111827;
+      background: #f9fafb;
+    }
+    .card {
+      background: #fff;
+      border: 1px solid #e5e7eb;
+      border-radius: 12px;
+      padding: 24px;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    }
+    h1 {
+      font-size: 20px;
+      margin: 0 0 6px;
+    }
+    .subtitle {
+      font-size: 14px;
+      color: #6b7280;
+      margin: 0 0 18px;
+    }
+    .dropzone {
+      display: block;
+      border: 2px dashed #d1d5db;
+      border-radius: 10px;
+      padding: 20px;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .dropzone:hover, .dropzone.dragover {
+      border-color: #111827;
+      background: #f3f4f6;
+    }
+    .dropzone input[type="file"] {
+      display: none;
+    }
+    .meta {
+      font-size: 13px;
+      color: #4b5563;
+      margin: 14px 0 0;
+      line-height: 1.5;
+    }
+    .error {
+      font-size: 13px;
+      color: #b91c1c;
+      margin: 10px 0 0;
+    }
+    img {
+      display: block;
+      max-width: 100%;
+      max-height: 440px;
+      margin: 18px auto 0;
+      border-radius: 8px;
+      border: 1px solid #e5e7eb;
+      background: #f3f4f6;
+    }
+    .actions {
+      margin-top: 18px;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+    button {
+      padding: 10px 18px;
+      font-size: 14px;
+      font-weight: 500;
+      border: none;
+      border-radius: 8px;
+      background: #111827;
+      color: #fff;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: #1f2937; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .badge {
+      font-size: 12px;
+      color: #065f46;
+      background: #d1fae5;
+      padding: 4px 8px;
+      border-radius: 999px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>4:6 Portrait Cropper &amp; Compressor</h1>
+    <p class="subtitle">Auto-crops any photo to a 4:6 portrait aspect ratio, compresses under 2 MB, and exports as JPEG.</p>
+
+    <label id="dropzone" class="dropzone">
+      <input id="fileInput" type="file" accept="image/*,.heic,.heif" />
+      <strong>Click to choose a photo</strong> or drag &amp; drop it here
+      <div style="font-size: 12px; color: #6b7280; margin-top: 4px;">JPEG, PNG, WebP, HEIC/HEIF &middot; Processed locally in your browser</div>
+    </label>
+
+    <p id="status" class="meta"></p>
+    <p id="error" class="error"></p>
+    <img id="preview" alt="Cropped 4:6 preview" hidden />
+
+    <div class="actions">
+      <button id="downloadBtn" disabled>Download JPEG</button>
+      <span id="badge" class="badge" hidden>Ready (&lt; 2 MB)</span>
+    </div>
+  </div>
+
+  <script>
+    const TARGET_RATIO = 4 / 6;        // Portrait 4:6 (2:3)
+    const MAX_BYTES = 2 * 1024 * 1024; // 2 MB
+    const MAX_OUTPUT_WIDTH = 2400;     // 2400x3600 = 600 DPI at 4x6 in
+
+    const dropzone = document.getElementById('dropzone');
+    const fileInput = document.getElementById('fileInput');
+    const statusEl = document.getElementById('status');
+    const errorEl = document.getElementById('error');
+    const previewEl = document.getElementById('preview');
+    const downloadBtn = document.getElementById('downloadBtn');
+    const badgeEl = document.getElementById('badge');
+
+    let outputBlob = null;
+    let outputName = 'cropped-4x6.jpg';
+    let previewUrl = null;
+    let heicLoaderPromise = null;
+
+    dropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzone.classList.add('dragover');
+    });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) processFile(file);
+    });
+
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (file) processFile(file);
+    });
+
+    downloadBtn.addEventListener('click', () => {
+      if (!outputBlob || !previewUrl) return;
+      const a = document.createElement('a');
+      a.href = previewUrl;
+      a.download = outputName;
+      a.click();
+    });
+
+    async function processFile(file) {
+      errorEl.textContent = '';
+      downloadBtn.disabled = true;
+      badgeEl.hidden = true;
+      previewEl.hidden = true;
+      statusEl.textContent = `Processing ${file.name} (${formatMB(file.size)})...`;
+
+      try {
+        let sourceBlob = file;
+        let bitmap;
+
+        try {
+          bitmap = await decodeWithOrientation(sourceBlob);
+        } catch (decodeErr) {
+          if (isHeicFile(file)) {
+            statusEl.textContent = 'HEIC detected — loading decoder in browser...';
+            sourceBlob = await convertHeicToJpeg(file);
+            bitmap = await decodeWithOrientation(sourceBlob);
+          } else {
+            throw decodeErr;
+          }
+        }
+
+        const origW = bitmap.width;
+        const origH = bitmap.height;
+
+        // 1. Center-crop to 4:6 portrait aspect ratio
+        const srcRatio = origW / origH;
+        let sx = 0, sy = 0, sw = origW, sh = origH;
+
+        if (srcRatio > TARGET_RATIO) {
+          sw = Math.round(origH * TARGET_RATIO);
+          sx = Math.round((origW - sw) / 2);
+        } else {
+          sh = Math.round(origW / TARGET_RATIO);
+          sy = Math.round((origH - sh) / 2);
+        }
+
+        // 2. Cap output dimensions while preserving exact 4:6 ratio
+        let outW = Math.min(sw, MAX_OUTPUT_WIDTH);
+        let outH = Math.round(outW / TARGET_RATIO);
+
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+
+        // 3. Compress under 2 MB: binary-search JPEG quality, then downscale if needed
+        let blob = null;
+        while (!blob || (blob.size > MAX_BYTES && outW >= 400)) {
+          canvas.width = outW;
+          canvas.height = outH;
+          ctx.fillStyle = '#ffffff'; // Fill white for transparent PNG/WebP inputs
+          ctx.fillRect(0, 0, outW, outH);
+          ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, outW, outH);
+
+          blob = await findBestJpeg(canvas, MAX_BYTES);
+          if (blob.size > MAX_BYTES) {
+            outW = Math.round(outW * 0.8);
+            outH = Math.round(outW / TARGET_RATIO);
+          }
+        }
+
+        if (typeof bitmap.close === 'function') bitmap.close();
+
+        if (!blob || blob.size > MAX_BYTES) {
+          throw new Error('Could not compress image under 2 MB.');
+        }
+
+        outputBlob = blob;
+        const baseName = file.name.replace(/\.[^.]+$/, '') || 'photo';
+        outputName = `${baseName}-4x6.jpg`;
+
+        if (previewUrl) URL.revokeObjectURL(previewUrl);
+        previewUrl = URL.createObjectURL(blob);
+        previewEl.src = previewUrl;
+        previewEl.hidden = false;
+        downloadBtn.disabled = false;
+        badgeEl.hidden = false;
+
+        statusEl.textContent =
+          `Original: ${origW}×${origH} (${formatMB(file.size)}) → ` +
+          `Output: ${outW}×${outH} (${formatMB(blob.size)})`;
+      } catch (err) {
+        statusEl.textContent = '';
+        errorEl.textContent = err?.message || 'Could not process this image.';
+        console.error(err);
+      }
+    }
+
+    async function decodeWithOrientation(blob) {
+      if (typeof createImageBitmap === 'function') {
+        return await createImageBitmap(blob, { imageOrientation: 'from-image' });
+      }
+      // Fallback for older browsers
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        return img;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    function isHeicFile(file) {
+      const name = (file.name || '').toLowerCase();
+      return (
+        file.type === 'image/heic' ||
+        file.type === 'image/heif' ||
+        name.endsWith('.heic') ||
+        name.endsWith('.heif')
+      );
+    }
+
+    function loadHeic2Any() {
+      if (window.heic2any) return Promise.resolve(window.heic2any);
+      if (heicLoaderPromise) return heicLoaderPromise;
+      heicLoaderPromise = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js';
+        script.onload = () => resolve(window.heic2any);
+        script.onerror = () => reject(new Error('Failed to load HEIC decoder (check network connection).'));
+        document.head.appendChild(script);
+      });
+      return heicLoaderPromise;
+    }
+
+    async function convertHeicToJpeg(file) {
+      const heic2any = await loadHeic2Any();
+      const result = await heic2any({ blob: file, toType: 'image/jpeg', quality: 0.92 });
+      return Array.isArray(result) ? result[0] : result;
+    }
+
+    function canvasToBlob(canvas, quality) {
+      return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+    }
+
+    async function findBestJpeg(canvas, maxBytes) {
+      let best = await canvasToBlob(canvas, 0.92);
+      if (best && best.size <= maxBytes) return best;
+
+      let low = 0.35;
+      let high = 0.92;
+      for (let i = 0; i < 6; i++) {
+        const mid = (low + high) / 2;
+        const candidate = await canvasToBlob(canvas, mid);
+        if (candidate && candidate.size <= maxBytes) {
+          best = candidate;
+          low = mid;
+        } else {
+          high = mid;
+        }
+      }
+      return best;
+    }
+
+    function formatMB(bytes) {
+      return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+    }
+  </script>
+</body>
+</html>
